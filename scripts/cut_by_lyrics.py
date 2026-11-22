@@ -20,6 +20,7 @@ cut_by_lyrics.py — 歌词感知的音乐分段切割（为 H3/AI 视频多段�
 BPM 来源优先级：--bpm/--first-beat 显式参数 > --analysis JSON > 自动分析（调用同目录 analyze_audio.py）。
 """
 import argparse, json, os, re, shutil, subprocess, sys, zipfile
+import numpy as np
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -222,6 +223,41 @@ def cut_one(ff, src, s, e, out, bitrate="192k"):
                        capture_output=True, text=True, encoding="utf-8")
     if r.returncode: raise RuntimeError(r.stderr[-500:])
 
+def _load_voice_wav(path):
+    import wave, numpy as np
+    ww = wave.open(path, "rb"); sr = ww.getframerate()
+    x = np.frombuffer(ww.readframes(ww.getnframes()), np.int16).astype(np.float32) / 32768.
+    return x, sr
+
+
+def report_audit(cu, voice_wav, guard):
+    """--audit：遍历全部 SRT 句缝，打印最低人声 dB 与 guard 可行窗，不切文件。"""
+    import numpy as np
+    x, sr = _load_voice_wav(voice_wav)
+    def db(t, half=0.05):
+        a, b = int(max(0, t - half) * sr), int(min(len(x) / sr, t + half) * sr)
+        return float(20 * np.log10(np.sqrt(np.mean(x[a:b] ** 2) + 1e-12)))
+    occ = cu.OCC
+    gaps = [(0.0, occ[0][0])] + \
+           [(occ[i][1], occ[i + 1][0]) for i in range(len(occ) - 1)] + \
+           [(occ[-1][1], cu.T)]
+    print("句缝气口审计（人声轨 0.05 半窗 RMS；深≤-30 / 浅>-15 / 中间为中等）：")
+    print("| 缝 | 区间 | 长 | 最低dB@ | guard窗 | 判定 |")
+    for i, (a, b) in enumerate(gaps):
+        if b - a < 0.02:
+            print("| J%d | %.3f 零缝交界 | — | %.1f | — | 交界点(legal) |" % (i, a, db(a)))
+            continue
+        best = None; t = a
+        while t <= b + 1e-9:
+            v = db(t)
+            if best is None or v < best[1]:
+                best = (t, v)
+            t += 0.02
+        verdict = "深气口" if best[1] <= -30 else ("浅缝/持续" if best[1] > -15 else "中等")
+        print("| G%d | %.3f–%.3f | %.2fs | %.1f @%.3f | [%.3f,%.3f] | %s |"
+              % (i, a, b, b - a, best[1], best[0], a + guard, b - guard, verdict))
+
+
 def verify(fp, outdir, rows, lyrics, T, min_seg, max_seg):
     segs = [(r["start"], r["end"]) for r in rows]
     problems = []
@@ -252,6 +288,11 @@ def main():
     ap.add_argument("--target", dest="target", type=float, default=12.5)
     ap.add_argument("--guard", type=float, default=0.06)
     ap.add_argument("--gap-step", dest="gap_step", type=float, default=0.02)
+    ap.add_argument("--voice-wav", help="分离人声 16k mono wav：切点 dB 复核与 --audit 用")
+    ap.add_argument("--audit", action="store_true", help="只做句缝气口审计表，不切文件")
+    ap.add_argument("--cuts", help="手动切点链(逗号秒)，跳过 DP；仍强制 legal() 与段长约束")
+    ap.add_argument("--shallow-threshold", type=float, default=-30.0,
+                    help="浅切点 dB 阈值（默认 -30，高于即标 shallow）")
     ap.add_argument("--bitrate", default="192k")
     ap.add_argument("--plan", action="store_true", help="只输出方案与校验，不切割")
     ap.add_argument("--zip", dest="zip_path", help="切割后打包到该 zip 路径")
@@ -285,7 +326,27 @@ def main():
 
     cu = Cutter(lyrics, T, bpm, fb, args.min_seg, args.max_seg, args.target,
                 args.guard, args.gap_step)
-    rows = cu.plan()
+
+    if args.audit:
+        if not args.voice_wav:
+            sys.exit("--audit 需要 --voice-wav（分离人声 16k mono）")
+        report_audit(cu, args.voice_wav, args.guard)
+        return
+
+    if args.cuts:
+        # 手动切点链：跳过 DP，仍强制 legal() 与段长硬约束（准确性不放宽）
+        bo = [0.0] + [float(x) for x in args.cuts.split(",")] + [round(T, 3)]
+        rows = []
+        for i in range(len(bo) - 1):
+            a, b = bo[i], bo[i + 1]
+            if i < len(bo) - 2:
+                assert cu.legal(b), "切点 %.3f 进入唱词内部（非法）" % b
+            rows.append(dict(seg=i + 1, start=round(a, 3), end=round(b, 3),
+                             length=round(b - a, 3), cut=cu.inside_any(b)))
+        bad = [r for r in rows if not (args.min_seg - EPS <= r["length"] <= args.max_seg + EPS)]
+        assert not bad, ("手动切点段长越界", [(r["seg"], r["length"]) for r in bad])
+    else:
+        rows = cu.plan()
     print(f"\n总时长 {T:.3f}s | BPM {bpm:.2f} beat {cu.beat:.3f}s bar {cu.bar:.3f}s 首拍 {fb:.3f}s "
           f"| 唱句 {len(lyrics)} 合并演唱区 {len(cu.OCC)} | 共 {len(rows)} 段\n")
     for r in rows:
@@ -318,6 +379,21 @@ def main():
                      "beats": cu.beats_in_segment(a, b)})
         print("已生成", nm)
 
+    # 切点 dB 复核（有人声轨时）：记录每切点 ±0.05s 人声电平，高于 shallow-threshold 标 shallow
+    cut_audit = []
+    if args.voice_wav and os.path.exists(args.voice_wav):
+        vx, vsr = _load_voice_wav(args.voice_wav)
+        def vdb(t, half=0.05):
+            a, b = int(max(0, t - half) * vsr), int(min(len(vx) / vsr, t + half) * vsr)
+            return float(20 * np.log10(np.sqrt(np.mean(vx[a:b] ** 2) + 1e-12)))
+        for r in rows[:-1]:
+            d = vdb(r["end"])
+            cut_audit.append({"cut": r["end"], "db": round(d, 1),
+                               "shallow": bool(d > args.shallow_threshold)})
+        print("\n切点 dB 复核：")
+        for c in cut_audit:
+            print("  %.3f  %.1f dB%s" % (c["cut"], c["db"], "  <==浅" if c["shallow"] else ""))
+
     meta = {"source": os.path.basename(args.audio), "srt": os.path.basename(args.srt),
             "bpm": bpm, "beat_sec": round(cu.beat, 4), "bar_sec": round(cu.bar, 4),
             "phrase_sec": round(8 * cu.beat, 4), "first_downbeat_sec": fb,
@@ -328,7 +404,8 @@ def main():
                 "downbeat": f"小节强拍 k%4==0（约{4*cu.beat:.2f}s）",
                 "onbeat": f"正拍 k%2==0（约{2*cu.beat:.2f}s）",
                 "offbeat": f"弱拍/反拍（每{cu.beat:.2f}s）"},
-            "note": "beats[].local 为相对段头秒(H3段内用)，global 为原曲时间；散板/自由句以 lyric_events 字位为准。"}
+            "note": "beats[].local 为相对段头秒(H3段内用)，global 为原曲时间；散板/自由句以 lyric_events 字位为准。",
+            "cut_audit": cut_audit}
     manifest = {"meta": meta, "segments": segs}
     (outdir / "cuts_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                                                encoding="utf-8")

@@ -70,16 +70,27 @@ python scripts/analyze_audio.py "song.mp3" --out analysis.json
 ```
 
 输出 BPM 候选（含半速/加倍）、选定 BPM、首拍、beat/bar/phrase 间隔、低能量间奏区间。
-慢板/古风常把正确速度报成“半速”：看候选里的半/倍速，用 `--bpm`（必要时加 `--first-beat`）锁定正确者。间奏一律以 SRT 的无唱句区间为准。
+**analyze 自动值只作候选、不直接采信**：慢板/古风常把正确速度报成“半速”，自动值也可能偏 2–3%。
+有 demucs 鼓轨时用 `scripts/lock_bpm.py` 以鼓轨 onset 8 分栅格全局相位锁相（三口径 top100/60/40 复算一致才锁定），产出 `bpm_lock.json`（bpm/beat/bar/first_downbeat_sec/half_speed_equiv/evidence）：
+
+```
+python -m demucs --two-stems drums -o workdir "song.mp3"
+python scripts/lock_bpm.py --drum workdir/htdemucs/song/drums.wav --out bpm_lock.json
+```
+
+切割时把锁定值传给 `--bpm/--first-beat`；间奏一律以 SRT 的无唱句区间为准。稀疏 onset（短曲/弱鼓/撤鼓段）下锁相可能被倍速峰假拟合，三口径分歧或稳态间隔对不上时按 troubleshooting §15.1 反证，必要时 `--bpm-low/--bpm-high` 约束扫描邻域。
 
 ### 第 2 步：先看方案，确认不切词
 
 ```
-python scripts/cut_by_lyrics.py --audio "song.mp3" --srt "song.srt" --outdir out --plan
-# BPM 不对：--bpm 60.75 [--first-beat 0.488]；也可用 --analysis analysis.json
+python scripts/cut_by_lyrics.py --audio "song.mp3" --srt "song.srt" --outdir out --plan --bpm 150.5 --first-beat 0.008
 ```
 
 `--plan` 只打印切点/段长/每段歌词/切词检查，不切文件。确认“切词 0 处、唱句完整”再继续。
+
+**气口审计（切前必做，有人声轨时）**：`--audit --voice-wav voice_16k.wav` 遍历全部 SRT 句缝，打印每缝最低人声 dB、最低点与 guard 可行窗，标注深气口(≤-30)/中等/浅缝持续(>-15)，不切文件。浅缝/持续缝不得当气口硬切。
+
+**手动切点链（DP 无解或需指定切点时）**：`--cuts "12.740,25.470,38.211"` 跳过 DP，但仍强制 `legal()`（切点不得进入唱句开区间）与段长 [min,max] 硬约束，准确性不放宽；配 `--voice-wav` 时自动测切点 dB 并把高于 `--shallow-threshold`(默认-30) 的点标 `shallow` 写入 manifest 的 `meta.cut_audit`。
 
 ### 第 3 步：实切 + manifest + 打包
 
@@ -100,22 +111,28 @@ manifest 的 `beats` 是按 BPM 推算的**等间隔理论网格**，不是真�
    # 产物 workdir/htdemucs/song/drums.wav
    ```
 
-2. **onset 检测 + 频谱聚类**：
+2. **onset 检测 + 频谱聚类**（锁定网格可选传入，避免 librosa 内部 tempo 漂移误杀事件）：
 
    ```
    python scripts/detect_drum_events.py --drum workdir/htdemucs/song/drums.wav \
-       --out drum_events.json
-   # 内部：librosa onset_detect -> 节拍网格门限 -> 频谱特征 KMeans 4 类
+       --bpm 150.5 --first 0.008 --out drum_events.json
+   # 不给 --bpm 时回退 librosa 自动 beat_track（原行为）；
+   # 稀疏鼓轨（事件很少）放宽 --delta 0.15 --grid-tol 0.15，参数写入 drum_detection；
+   # 内部：librosa onset_detect -> 节拍网格门限 -> 频谱特征 KMeans 4 类（样本不足自动降级逐条归类）
    # 输出 kick/snare/hihat/other，每事件带 confidence/strength/beat_index/grid_offset
    ```
 
-3. **并入 manifest**：
+3. **并入 manifest + 收尾打包**（`scripts/finalize.py` 替代旧的硬编码 `merge_drum_manifest.py`）：
 
    ```
-   python scripts/merge_drum_manifest.py   # 路径在脚本内按实际位置配置
+   python scripts/finalize.py --manifest out/cuts_manifest.json --drum drum_events.json \
+       --srt song.srt --out-dir out --title "歌名" --notes notes.md \
+       --zip "歌名_H3分段_N段_不切歌词.zip"
    ```
 
-   产出含 `drum_events`（全局）、`drum_detection`（方法元数据）及每段段内 `drum_events`（带 `local`）的完整 JSON。归属校验通过后，用该完整 manifest 替换分段目录中的 `cuts_manifest.json` 并重新打包 zip（9 个 MP3 保持不变）。
+   并入全局 `drum_events`/`drum_detection` 与每段段内 `drum_events`(带 `local`)，归属数量校验一致；
+   由原始 SRT 重写 `.srt`/`.lrc`（不改字），生成人读分段清单（段表 + 切点 dB 核验表 + `--notes` 说明），
+   最后打包 mp3 + manifest（旧 mp3 不变）。
 
 **边界与诚实要求**：这是启发式反推、非逐音真值；`other` 是不满足 kick/snare/hihat 典型频谱的打击（可能含 tom/打击乐/弱奏/分离残留），不强行归类；弱音可能漏检。检测到的实际 tempo 若与 `analyze_audio` 结果不一致，以检测为准并在 `drum_detection` 注明，不得掩盖。
 
@@ -124,9 +141,12 @@ manifest 的 `beats` 是按 BPM 推算的**等间隔理论网格**，不是真�
 - `scripts/align_lyrics_local.py`：**无时间轴时的默认入口**。人声分离→faster-whisper 锚点→wav2vec2 CTC 对给定原文强制对齐→结尾齐唱重复取首遍→能量校验，输出 LRC + SRT + `.align.json`。支持日/中/英（内置模型）及任意字符型 wav2vec2 语种（`--align-model`）；不依赖“识别出歌词”，对原文对齐，因此齐唱、强伴奏、长拖音下主歌仍逐句准。
 - `scripts/transcribe_lyrics.py`：中/英文歌、什么歌词都没有时，用 mediakit-cli 云端 ASR 识别，生成 SRT 草稿 + `.asr.json`，列低置信句；**草稿必须人工校对**；不支持日语等非中英语种。
 - `scripts/analyze_audio.py`：ffmpeg 解码后做 onset 包络自相关测 BPM（半/倍速相位扫描防八度错）、估首拍、列低能量区间。
-- `scripts/cut_by_lyrics.py`：内置标准 SRT 解析器（兼容 UTF-8 BOM/GBK、逗号毫秒、CRLF、`<i>`/`{\an8}` 标签、多行歌词、中英文，日文同样适用）；全局动态规划选切点；写 manifest；ffprobe 自检；可选 zip。
-- `scripts/detect_drum_events.py`：在 demucs 鼓轨上做 librosa onset 峰值检测、节拍网格门限与频谱特征 KMeans(4) 聚类，输出 kick/snare/hihat/other 事件及置信度；全部基于真实音频、可复现，不编造。
-- `scripts/merge_drum_manifest.py`：把鼓事件并入 cuts_manifest，生成全局与段内（`local`）视图，并做归属一致性校验。
+- `scripts/cut_by_lyrics.py`：内置标准 SRT 解析器（兼容 UTF-8 BOM/GBK、逗号毫秒、CRLF、`<i>`/`{\an8}` 标签、多行歌词、中英文，日文同样适用）；全局动态规划选切点；`--audit` 句缝气口审计表；`--cuts` 手动切点链（仍强制 legal 与段长）；`--voice-wav` 切点 dB 复核并写 `meta.cut_audit`；写 manifest；ffprobe 自检；可选 zip。
+- `scripts/lock_bpm.py`：demucs 鼓轨 onset 8 分栅格全局相位锁相，三口径复算，输出 bpm/beat/bar/first_downbeat/半速等价；不采信 analyze 自动值。
+- `scripts/separate_voice.py`：封装 mediakit-cli audio separate-voice（提交→轮询→下载→16k mono），产出人声 wav 与 sep_result.json，替代每首手写下载脚本。
+- `scripts/finalize.py`：鼓点并入 manifest、SRT/LRC 重写、分段清单生成、zip 打包的通用收尾（替代硬编码 merge_drum_manifest.py 与手写 finalize）。
+- `scripts/detect_drum_events.py`：在 demucs 鼓轨上做 librosa onset 峰值检测、节拍网格门限与频谱特征 KMeans(4) 聚类，输出 kick/snare/hihat/other 事件及置信度；`--bpm/--first` 传入锁定网格，缺省回退 librosa 自动；全部基于真实音频、可复现，不编造。
+- `scripts/merge_drum_manifest.py`：旧版硬编码路径并入脚本，保留兼容；新流程以 finalize.py 为准。
 
 ## 切割规格（默认）
 

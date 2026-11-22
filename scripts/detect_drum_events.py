@@ -18,14 +18,21 @@ import numpy as np, librosa
 from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
 
-def detect(drum_path, delta=0.3, grid_tol=0.09, sr=22050, hop=512):
+def detect(drum_path, delta=0.3, grid_tol=0.09, sr=22050, hop=512,
+           lock_bpm=None, lock_first=None):
     y, sr = librosa.load(drum_path, sr=sr, mono=True)
     oenv = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
-    # 节拍网格（半速 beat 后倍速）
-    _, bf = librosa.beat.beat_track(y=y, sr=sr, hop_length=hop)
-    bt = librosa.frames_to_time(bf, sr=sr, hop_length=hop)
-    grid = np.sort(np.concatenate([bt, (bt[:-1] + bt[1:]) / 2]))
-    tempo = float(librosa.feature.tempo(y=y, sr=sr)[0])
+    # 节拍网格：给 --bpm/--first 用锁定网格；否则 librosa 自动 beat_track（原行为）
+    if lock_bpm:
+        beat = 60.0 / lock_bpm
+        bt = np.arange(lock_first or 0.0, len(y) / sr, beat)
+        grid = np.sort(np.concatenate([bt, (bt[:-1] + bt[1:]) / 2]))
+        tempo = lock_bpm
+    else:
+        _, bf = librosa.beat.beat_track(y=y, sr=sr, hop_length=hop)
+        bt = librosa.frames_to_time(bf, sr=sr, hop_length=hop)
+        grid = np.sort(np.concatenate([bt, (bt[:-1] + bt[1:]) / 2]))
+        tempo = float(librosa.feature.tempo(y=y, sr=sr)[0])
     # 离散 onset
     fr = librosa.onset.onset_detect(y=y, sr=sr, onset_envelope=oenv,
                                     hop_length=hop, delta=delta)
@@ -50,27 +57,48 @@ def detect(drum_path, delta=0.3, grid_tol=0.09, sr=22050, hop=512):
                   cent[a:b].mean() / sr, flat[a:b].mean()])
     X = np.array(X)
     Xs = StandardScaler().fit_transform(X)
-    km = KMeans(4, n_init=10, random_state=0).fit(Xs)
-    lab = km.labels_
-    cdist = np.min(np.abs(
-        Xs[:, None, :] - km.cluster_centers_[None, :, :]).sum(2), axis=1)
-    mean = {c: X[lab == c].mean(0) for c in range(4)}
-    hi_c = max(mean, key=lambda c: mean[c][4])
-    kick_c = max((c for c in mean if c != hi_c), key=lambda c: mean[c][0])
-    sn_c = max((c for c in mean if c not in (hi_c, kick_c)), key=lambda c: mean[c][3])
-    ot_c = [c for c in mean if c not in (hi_c, kick_c, sn_c)][0]
-    name = {kick_c: "kick", sn_c: "snare", hi_c: "hihat", ot_c: "other"}
+    n_cl = min(4, len(Xs))
+    if n_cl >= 2:
+        km = KMeans(n_cl, n_init=10, random_state=0).fit(Xs)
+        lab = km.labels_
+        cdist = np.min(np.abs(
+            Xs[:, None, :] - km.cluster_centers_[None, :, :]).sum(2), axis=1)
+        mean = {c: X[lab == c].mean(0) for c in range(n_cl)}
+        hi_c = max(mean, key=lambda c: mean[c][4])
+        kick_c = max((c for c in mean if c != hi_c), key=lambda c: mean[c][0])
+        sn_c = max((c for c in mean if c not in (hi_c, kick_c)), key=lambda c: mean[c][3])
+        rest = [c for c in mean if c not in (hi_c, kick_c, sn_c)]
+        ot_c = rest[0] if rest else next(c for c in mean if c not in (hi_c, kick_c, sn_c))
+        name = {kick_c: "kick", sn_c: "snare", hi_c: "hihat", ot_c: "other"}
+    else:
+        # 样本极少：按频谱带能量逐条归类，不做聚类
+        lab = np.zeros(len(Xs), dtype=int)
+        cdist = np.zeros(len(Xs))
+        name = {}
+        for i, row in enumerate(X):
+            low, mid, hi = row[0], row[1], row[2]
+            if hi >= max(low, mid) and hi > 0.35:
+                name[i] = "hihat"
+            elif low >= mid and low > 0.35:
+                name[i] = "kick"
+            elif mid >= low and mid > 0.3:
+                name[i] = "snare"
+            else:
+                name[i] = "other"
+        # 兼容下方按 lab 取 c 的写法：逐条直接给类型
+        def _type_of(i): return name[i]
     # 置信度
     s_rank = oenv[fr] / (np.percentile(oenv, 99) or 1)
     typ_pen = {c: (0.0 if c == ot_c else 0.08) for c in range(4)}
     events = []
     for i in range(len(tt)):
         c = lab[i]
+        etype = name[c] if n_cl >= 2 else _type_of(i)
         gpart = 0.1 * (1 - abs(goff[i]) / grid_tol)
-        conf = 0.45 + 0.27 * min(s_rank[i], 1) + gpart + typ_pen[c] - 0.05 * min(cdist[i], 2)
+        conf = 0.45 + 0.27 * min(s_rank[i], 1) + gpart + (0.0 if etype == "other" else 0.08) - 0.05 * min(cdist[i], 2)
         events.append({
             "time": round(float(tt[i]), 4),
-            "type": name[c],
+            "type": etype,
             "confidence": round(float(min(conf, 0.97)), 2),
             "strength": round(float(oenv[fr[i]]), 3),
             "beat_index": int(gidx[i]),
@@ -97,8 +125,11 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="")
     ap.add_argument("--delta", type=float, default=0.3)
     ap.add_argument("--grid-tol", type=float, default=0.09)
+    ap.add_argument("--bpm", type=float, default=None, help="锁定 BPM（配合 --first）；缺省 librosa 自动")
+    ap.add_argument("--first", type=float, default=None, help="锁定首拍/下拍秒")
     args = ap.parse_args()
-    events, meta = detect(args.drum, args.delta, args.grid_tol)
+    events, meta = detect(args.drum, args.delta, args.grid_tol,
+                          lock_bpm=args.bpm, lock_first=args.first)
     print(json.dumps(meta, ensure_ascii=False, indent=2))
     print("前 10 事件:")
     for e in events[:10]:

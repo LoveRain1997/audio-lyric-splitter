@@ -339,12 +339,12 @@ def tokenize_lines(lines, tok, tker, warn=True):
     return ids, line_span, alltok
 
 def ctc_align(audio, sr, lines, tok, language, align_model, hf_endpoint):
-    from transformers import Wav2Vec2ForCTC, AutoProcessor
+    from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
     model_id = align_model or ALIGN_MODELS.get(language)
     if not model_id:
         sys.exit(f"未内置语种 {language} 的 CTC 模型，请用 --align-model 指定字符型 wav2vec2 模型。")
     print(f"[3/6] 加载 CTC 对齐模型：{model_id}")
-    proc = AutoProcessor.from_pretrained(model_id)
+    proc = Wav2Vec2Processor.from_pretrained(model_id)
     model = Wav2Vec2ForCTC.from_pretrained(model_id).eval()
     bundle = (model, proc)
     ids, line_span, alltok = tokenize_lines(lines, tok, proc.tokenizer)
